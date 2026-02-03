@@ -1,0 +1,53 @@
+# METR-LA: Graph Gaussian Prior + GNN Velocity Field
+# Full graph structure in both prior and velocity field
+
+# Data
+data:
+  dataset: metr-la
+  data_dir: ./data
+  normalize: true
+
+# Model - GNN (uses graph structure)
+model:
+  type: gnn
+  feat_dim: 1
+  hidden_dim: 64
+  num_layers: 4
+  time_embed_dim: 32
+  t_pred: 12
+
+# Prior - Graph Gaussian with Laplacian-based covariance
+prior:
+  type: graph_gaussian
+  alpha: 1.0
+  s: 1.0
+  temporal_correlation: 0.0
+
+# Training
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  clip_grad: 1.0
+  scheduler:
+    type: cosine
+    warmup_epochs: 5
+    min_lr: 0.00001
+
+# Inference
+inference:
+  num_steps: 100
+  solver: euler
+  num_samples: 20
+
+# Logging
+logging:
+  log_every: 100
+  val_every: 1
+  save_every: 10
+  checkpoint_dir: ./checkpoints/metr_la_graph_gaussian_gnn
+
+# Device
+device: cuda
+seed: 42

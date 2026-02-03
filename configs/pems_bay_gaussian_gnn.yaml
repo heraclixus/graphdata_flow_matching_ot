@@ -1,0 +1,50 @@
+# PEMS-BAY: Standard Gaussian Prior + GNN Velocity Field
+# Tests if GNN alone (without graph prior) is sufficient
+
+# Data
+data:
+  dataset: pems-bay
+  data_dir: ./data
+  normalize: true
+
+# Model - GNN (uses graph structure)
+model:
+  type: gnn
+  feat_dim: 1
+  hidden_dim: 64
+  num_layers: 4
+  time_embed_dim: 32
+  t_pred: 12
+
+# Prior - Standard Gaussian N(0, I)
+prior:
+  type: gaussian
+
+# Training
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  clip_grad: 1.0
+  scheduler:
+    type: cosine
+    warmup_epochs: 5
+    min_lr: 0.00001
+
+# Inference
+inference:
+  num_steps: 100
+  solver: euler
+  num_samples: 20
+
+# Logging
+logging:
+  log_every: 100
+  val_every: 1
+  save_every: 10
+  checkpoint_dir: ./checkpoints/pems_bay_gaussian_gnn
+
+# Device
+device: cuda
+seed: 42
