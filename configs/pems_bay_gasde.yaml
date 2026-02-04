@@ -1,0 +1,58 @@
+# PEMS-BAY: GASDE Baseline
+# Graph-Aware SDE diffusion model for forecasting
+
+# Data
+data:
+  dataset: pems-bay
+  data_dir: ./data
+  normalize: true
+
+# Model - GASDE uses a denoiser instead of velocity field
+model:
+  type: gasde
+  feat_dim: 1
+  hidden_dim: 24  # Channel dimension C
+  time_embed_dim: 64
+  t_pred: 12
+  t_cond: 12
+
+# GASDE-specific config
+gasde:
+  # SDE parameters
+  gamma: 0.8      # Laplacian regularization: L_gamma = L + gamma * I
+  S: 7.0          # Total "heat" diffused
+  sigma: 1.0      # Noise scale
+  T: 1.0          # Time horizon
+  alpha: 4.0      # Schedule power
+  c_min: 0.1      # Minimum rate
+  # Model parameters
+  Ks: [5, 5, 5]   # Chebyshev polynomial orders for each layer
+  tv_weight: 0.005  # Total variation regularization
+
+# Training
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  clip_grad: 1.0
+  scheduler:
+    type: cosine
+    warmup_epochs: 5
+    min_lr: 0.00001
+
+# Inference
+inference:
+  num_steps: 100
+  num_samples: 5
+
+# Logging
+logging:
+  log_every: 100
+  val_every: 1
+  save_every: 10
+  checkpoint_dir: ./checkpoints/pems_bay_gasde
+
+# Device
+device: cuda
+seed: 42

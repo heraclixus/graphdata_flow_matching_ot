@@ -1,0 +1,51 @@
+# METR-LA: DiffSTG Baseline
+# DDPM-style diffusion with U-Net for traffic forecasting
+
+# Data
+data:
+  dataset: metr-la
+  data_dir: ./data
+  normalize: true
+
+# Model
+model:
+  type: diffstg
+  feat_dim: 1
+  hidden_dim: 64
+  t_pred: 12
+  t_cond: 12
+
+# DiffSTG-specific config
+diffstg:
+  n_diffusion_steps: 100  # Number of diffusion steps
+  sample_steps: 10        # DDIM sampling steps
+  beta_schedule: quad     # 'uniform' or 'quad'
+  beta_start: 0.0001
+  beta_end: 0.02
+
+# Training
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  clip_grad: 1.0
+  scheduler:
+    type: cosine
+    warmup_epochs: 5
+    min_lr: 0.00001
+
+# Inference
+inference:
+  num_samples: 5
+
+# Logging
+logging:
+  log_every: 100
+  val_every: 1
+  save_every: 10
+  checkpoint_dir: ./checkpoints/metr_la_diffstg
+
+# Device
+device: cuda
+seed: 42

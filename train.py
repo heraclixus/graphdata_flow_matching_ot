@@ -1,5 +1,10 @@
 """
 Training script for Conditional Flow Matching on traffic forecasting.
+
+Supports:
+- CFM (Conditional Flow Matching) with various velocity fields (GNN, MLP, Cheb)
+- GASDE (Graph-Aware SDE) baseline
+- DiffSTG (DDPM-style diffusion) baseline
 """
 import os
 import yaml
@@ -15,6 +20,24 @@ from src.models import ConditionalVelocityGNN, ConditionalVelocityMLP, Condition
 from src.priors import GaussianPrior, GraphGaussianPrior
 from src.training import CFMTrainer
 from src.inference import FlowForecaster
+
+# GASDE baseline imports
+try:
+    from baselines.gasde import GASDE, DenoiserGNN
+    from baselines.gasde.trainer import ConditionalDenoiserGNN, GASDETrainer, GASDEForecaster
+    GASDE_AVAILABLE = True
+except ImportError:
+    GASDE_AVAILABLE = False
+
+# DiffSTG baseline imports
+try:
+    from baselines.diffstg.trainer import (
+        DiffSTGWrapper, DiffSTGTrainer, DiffSTGForecaster, create_diffstg_config
+    )
+    DIFFSTG_AVAILABLE = True
+except ImportError as e:
+    DIFFSTG_AVAILABLE = False
+    print(f"DiffSTG not available: {e}")
 
 
 def set_seed(seed: int):
@@ -90,6 +113,49 @@ def create_model(config: dict, num_nodes: int, device: str) -> nn.Module:
     return model.to(device)
 
 
+def create_gasde_model(config: dict, adj_matrix: np.ndarray, num_nodes: int, device: str):
+    """Create GASDE denoiser model and SDE."""
+    if not GASDE_AVAILABLE:
+        raise ImportError("GASDE not available. Check baselines/gasde/ installation.")
+    
+    # Compute normalized Laplacian
+    laplacian_norm = compute_laplacian(adj_matrix, normalized=True)
+    L_norm = torch.tensor(laplacian_norm, dtype=torch.float32, device=device)
+    
+    # Add regularization: L_gamma = L + gamma * I
+    gasde_config = config.get('gasde', {})
+    gamma = gasde_config.get('gamma', 0.8)
+    L_gamma = L_norm + gamma * torch.eye(num_nodes, device=device)
+    
+    # Create SDE
+    sde = GASDE(
+        L_gamma=L_gamma,
+        S=gasde_config.get('S', 7.0),
+        sigma=gasde_config.get('sigma', 1.0),
+        T=gasde_config.get('T', 1.0),
+        alpha=gasde_config.get('alpha', 4.0),
+        c_min=gasde_config.get('c_min', 0.1),
+        device=device,
+    )
+    
+    # Create conditional denoiser model
+    model = ConditionalDenoiserGNN(
+        S=L_norm,
+        num_nodes=num_nodes,
+        feat_dim=config['model']['feat_dim'],
+        t_pred=config['model']['t_pred'],
+        t_cond=config['model'].get('t_cond', 12),
+        Ks=gasde_config.get('Ks', [5, 5, 5]),
+        t_dim=config['model'].get('time_embed_dim', 64),
+        C=config['model'].get('hidden_dim', 24),
+        activation="silu",
+        use_layernorm=True,
+        use_residual=True,
+    ).to(device)
+    
+    return model, sde
+
+
 def create_prior(config: dict, adj_matrix: np.ndarray, device: str):
     """Create prior distribution."""
     prior_type = config['prior']['type']
@@ -141,8 +207,359 @@ def create_scheduler(optimizer, config: dict, steps_per_epoch: int):
     return None
 
 
+def train_gasde(config: dict, train_loader, val_loader, test_loader,
+                adj_matrix, scaler, device: str):
+    """
+    Training function for GASDE baseline.
+    
+    GASDE uses score matching / denoising approach instead of flow matching.
+    """
+    if not GASDE_AVAILABLE:
+        raise ImportError("GASDE not available. Install dependencies in baselines/gasde/")
+    
+    print("\n" + "="*50)
+    print("Training GASDE Baseline")
+    print("="*50)
+    
+    num_nodes = adj_matrix.shape[0]
+    
+    # Create GASDE model and SDE
+    print("\nCreating GASDE model...")
+    model, sde = create_gasde_model(config, adj_matrix, num_nodes, device)
+    
+    # Print model info
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Model parameters: {num_params:,}")
+    
+    # Create optimizer
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config['training']['learning_rate'],
+        weight_decay=config['training']['weight_decay'],
+    )
+    
+    # Create scheduler
+    scheduler = create_scheduler(optimizer, config, len(train_loader))
+    
+    # Create trainer
+    gasde_config = config.get('gasde', {})
+    trainer = GASDETrainer(
+        model=model,
+        sde=sde,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        device=device,
+        clip_grad=config['training']['clip_grad'],
+        tv_weight=gasde_config.get('tv_weight', 5e-3),
+    )
+    
+    # Create checkpoint directory
+    ckpt_dir = config['logging']['checkpoint_dir']
+    os.makedirs(ckpt_dir, exist_ok=True)
+    
+    # Training loop
+    print("\nStarting GASDE training...")
+    best_val_loss = float('inf')
+    
+    for epoch in range(config['training']['epochs']):
+        # Train
+        model.train()
+        train_metrics = {'loss': 0.0}
+        num_batches = 0
+        
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{config['training']['epochs']}")
+        for batch in pbar:
+            metrics = trainer.train_step(batch)
+            
+            train_metrics['loss'] += metrics['loss']
+            num_batches += 1
+            
+            pbar.set_postfix({
+                'loss': f"{metrics['loss']:.4f}",
+                'lr': f"{optimizer.param_groups[0]['lr']:.6f}",
+            })
+        
+        train_metrics['loss'] /= num_batches
+        
+        # Validate
+        if (epoch + 1) % config['logging']['val_every'] == 0:
+            model.eval()
+            val_loss = 0.0
+            val_batches = 0
+            
+            with torch.no_grad():
+                for batch in val_loader:
+                    x_cond = batch['x_cond'].to(device)
+                    x_target = batch['x_target'].to(device)
+                    metrics = trainer.compute_loss(x_cond, x_target)
+                    val_loss += metrics['loss'].item()
+                    val_batches += 1
+            
+            val_loss /= val_batches
+            
+            print(f"\nEpoch {epoch+1}: "
+                  f"Train Loss = {train_metrics['loss']:.4f}, "
+                  f"Val Loss = {val_loss:.4f}")
+            
+            # Save best model
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'val_loss': best_val_loss,
+                    'config': config,
+                }, os.path.join(ckpt_dir, 'best_model.pt'))
+                print(f"  -> Saved best model (val_loss = {best_val_loss:.4f})")
+        
+        # Save checkpoint periodically
+        if (epoch + 1) % config['logging']['save_every'] == 0:
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'config': config,
+            }, os.path.join(ckpt_dir, f'checkpoint_epoch_{epoch+1}.pt'))
+    
+    # Final evaluation
+    print("\n" + "="*50)
+    print("Final Evaluation")
+    print("="*50)
+    
+    # Load best model
+    best_ckpt = load_checkpoint(os.path.join(ckpt_dir, 'best_model.pt'), device)
+    model.load_state_dict(best_ckpt['model_state_dict'])
+    model.eval()
+    
+    # Create forecaster
+    forecaster = GASDEForecaster(
+        model=model,
+        sde=sde,
+        device=device,
+        num_steps=config['inference']['num_steps'],
+    )
+    
+    # Evaluate on test set
+    print("\nEvaluating on test set...")
+    all_preds = []
+    all_targets = []
+    
+    for batch in tqdm(test_loader, desc="Testing"):
+        x_cond = batch['x_cond'].to(device)
+        x_target = batch['x_target'].to(device)
+        
+        pred = forecaster.forecast(x_cond, num_samples=config['inference'].get('num_samples', 1))
+        pred_mean = pred.mean(dim=1)  # Average over samples
+        
+        all_preds.append(pred_mean.cpu())
+        all_targets.append(x_target.cpu())
+    
+    all_preds = torch.cat(all_preds, dim=0)
+    all_targets = torch.cat(all_targets, dim=0)
+    
+    # Inverse transform
+    all_preds_original = scaler.inverse_transform(all_preds.numpy())
+    all_targets_original = scaler.inverse_transform(all_targets.numpy())
+    
+    # Compute metrics
+    mae = np.abs(all_preds_original - all_targets_original).mean()
+    rmse = np.sqrt(((all_preds_original - all_targets_original) ** 2).mean())
+    mape = np.abs((all_preds_original - all_targets_original) / (all_targets_original + 1e-5)).mean() * 100
+    
+    print(f"\nTest Results (GASDE):")
+    print(f"  MAE:  {mae:.4f}")
+    print(f"  RMSE: {rmse:.4f}")
+    print(f"  MAPE: {mape:.2f}%")
+    
+    return {
+        'mae': mae,
+        'rmse': rmse,
+        'mape': mape,
+    }
+
+
+def train_diffstg(config: dict, train_loader, val_loader, test_loader,
+                  adj_matrix, scaler, device: str):
+    """
+    Training function for DiffSTG baseline.
+    
+    DiffSTG uses DDPM-style diffusion with U-Net denoiser.
+    """
+    if not DIFFSTG_AVAILABLE:
+        raise ImportError("DiffSTG not available. Install easydict: pip install easydict")
+    
+    print("\n" + "="*50)
+    print("Training DiffSTG Baseline")
+    print("="*50)
+    
+    num_nodes = adj_matrix.shape[0]
+    
+    # Create DiffSTG config
+    diffstg_cfg = config.get('diffstg', {})
+    diffstg_config = create_diffstg_config(
+        num_nodes=num_nodes,
+        adj_matrix=adj_matrix,
+        feat_dim=config['model']['feat_dim'],
+        t_pred=config['model']['t_pred'],
+        t_cond=config['model'].get('t_cond', 12),
+        hidden_dim=config['model'].get('hidden_dim', 64),
+        n_diffusion_steps=diffstg_cfg.get('n_diffusion_steps', 100),
+        sample_steps=diffstg_cfg.get('sample_steps', 10),
+        beta_schedule=diffstg_cfg.get('beta_schedule', 'quad'),
+        beta_start=diffstg_cfg.get('beta_start', 0.0001),
+        beta_end=diffstg_cfg.get('beta_end', 0.02),
+        device=device,
+    )
+    
+    # Create model
+    print("\nCreating DiffSTG model...")
+    model = DiffSTGWrapper(diffstg_config).to(device)
+    
+    # Print model info
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Model parameters: {num_params:,}")
+    
+    # Create optimizer
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config['training']['learning_rate'],
+        weight_decay=config['training']['weight_decay'],
+    )
+    
+    # Create scheduler
+    scheduler = create_scheduler(optimizer, config, len(train_loader))
+    
+    # Create trainer
+    trainer = DiffSTGTrainer(
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        device=device,
+        clip_grad=config['training']['clip_grad'],
+    )
+    
+    # Create checkpoint directory
+    ckpt_dir = config['logging']['checkpoint_dir']
+    os.makedirs(ckpt_dir, exist_ok=True)
+    
+    # Training loop
+    print("\nStarting DiffSTG training...")
+    best_val_loss = float('inf')
+    
+    for epoch in range(config['training']['epochs']):
+        # Train
+        model.train()
+        train_metrics = {'loss': 0.0}
+        num_batches = 0
+        
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{config['training']['epochs']}")
+        for batch in pbar:
+            metrics = trainer.train_step(batch)
+            
+            train_metrics['loss'] += metrics['loss']
+            num_batches += 1
+            
+            pbar.set_postfix({
+                'loss': f"{metrics['loss']:.4f}",
+                'lr': f"{optimizer.param_groups[0]['lr']:.6f}",
+            })
+        
+        train_metrics['loss'] /= num_batches
+        
+        # Validate
+        if (epoch + 1) % config['logging']['val_every'] == 0:
+            model.eval()
+            val_loss = 0.0
+            val_batches = 0
+            
+            with torch.no_grad():
+                for batch in val_loader:
+                    x_cond = batch['x_cond'].to(device)
+                    x_target = batch['x_target'].to(device)
+                    metrics = trainer.compute_loss(x_cond, x_target)
+                    val_loss += metrics['loss'].item()
+                    val_batches += 1
+            
+            val_loss /= val_batches
+            
+            print(f"\nEpoch {epoch+1}: "
+                  f"Train Loss = {train_metrics['loss']:.4f}, "
+                  f"Val Loss = {val_loss:.4f}")
+            
+            # Save best model
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'val_loss': best_val_loss,
+                    'config': config,
+                }, os.path.join(ckpt_dir, 'best_model.pt'))
+                print(f"  -> Saved best model (val_loss = {best_val_loss:.4f})")
+        
+        # Save checkpoint periodically
+        if (epoch + 1) % config['logging']['save_every'] == 0:
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'config': config,
+            }, os.path.join(ckpt_dir, f'checkpoint_epoch_{epoch+1}.pt'))
+    
+    # Final evaluation
+    print("\n" + "="*50)
+    print("Final Evaluation")
+    print("="*50)
+    
+    # Load best model
+    best_ckpt = load_checkpoint(os.path.join(ckpt_dir, 'best_model.pt'), device)
+    model.load_state_dict(best_ckpt['model_state_dict'])
+    model.eval()
+    
+    # Create forecaster
+    forecaster = DiffSTGForecaster(model=model, device=device)
+    
+    # Evaluate on test set
+    print("\nEvaluating on test set...")
+    all_preds = []
+    all_targets = []
+    
+    for batch in tqdm(test_loader, desc="Testing"):
+        x_cond = batch['x_cond'].to(device)
+        x_target = batch['x_target'].to(device)
+        
+        pred = forecaster.forecast(x_cond, num_samples=config['inference'].get('num_samples', 1))
+        pred_mean = pred.mean(dim=1)  # Average over samples
+        
+        all_preds.append(pred_mean.cpu())
+        all_targets.append(x_target.cpu())
+    
+    all_preds = torch.cat(all_preds, dim=0)
+    all_targets = torch.cat(all_targets, dim=0)
+    
+    # Inverse transform
+    all_preds_original = scaler.inverse_transform(all_preds.numpy())
+    all_targets_original = scaler.inverse_transform(all_targets.numpy())
+    
+    # Compute metrics
+    mae = np.abs(all_preds_original - all_targets_original).mean()
+    rmse = np.sqrt(((all_preds_original - all_targets_original) ** 2).mean())
+    mape = np.abs((all_preds_original - all_targets_original) / (all_targets_original + 1e-5)).mean() * 100
+    
+    print(f"\nTest Results (DiffSTG):")
+    print(f"  MAE:  {mae:.4f}")
+    print(f"  RMSE: {rmse:.4f}")
+    print(f"  MAPE: {mape:.2f}%")
+    
+    return {
+        'mae': mae,
+        'rmse': rmse,
+        'mape': mape,
+    }
+
+
 def train(config: dict):
-    """Main training function."""
+    """Main training function for CFM models."""
     # Set seed
     set_seed(config.get('seed', 42))
     
@@ -183,7 +600,20 @@ def train(config: dict):
         num_workers=4,
     )
     
-    # Create model
+    # Check if using GASDE baseline
+    model_type = config['model'].get('type', 'gnn')
+    
+    if model_type == 'gasde':
+        # Use GASDE baseline
+        return train_gasde(config, train_loader, val_loader, test_loader, 
+                          adj_matrix, scaler, device)
+    
+    if model_type == 'diffstg':
+        # Use DiffSTG baseline
+        return train_diffstg(config, train_loader, val_loader, test_loader,
+                            adj_matrix, scaler, device)
+    
+    # Create CFM model
     print("\nCreating model...")
     num_nodes = train_dataset.num_nodes
     model = create_model(config, num_nodes, device)
@@ -210,7 +640,8 @@ def train(config: dict):
     # Create scheduler
     scheduler = create_scheduler(optimizer, config, len(train_loader))
     
-    # Create trainer
+    # Create trainer with optional OT coupling
+    ot_config = config.get('ot', {})
     trainer = CFMTrainer(
         model=model,
         prior=prior,
@@ -218,6 +649,8 @@ def train(config: dict):
         scheduler=scheduler,
         device=device,
         clip_grad=config['training']['clip_grad'],
+        ot_type=ot_config.get('type', 'independent'),
+        sigma=ot_config.get('sigma', 0.0),
     )
     
     # Create checkpoint directory
